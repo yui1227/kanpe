@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage(Keys.centerTranslation) private var centerTranslation = true
     @AppStorage(Keys.captureWindow) private var captureWindow = true
     @AppStorage(Keys.subtitleLines) private var subtitleLines = 3
+    @AppStorage(Keys.livePreview) private var livePreview = true
 
     @State private var testing = false
     @State private var testResult = ""
@@ -76,7 +77,8 @@ struct SettingsView: View {
 
             Section("聽譯（聲音翻譯）") {
                 Stepper("字幕條顯示最近 \(subtitleLines) 句", value: $subtitleLines, in: 1...8)
-                Text("從選單列的「聲音來源」選擇要聽的 App（例如「音樂」播放的廣播劇 CD），只會擷取那個 App 的聲音。辨識語言跟著「來源語言」設定，自動偵測時用日文。")
+                Toggle("邊講邊翻（辨識中就先顯示暫定譯文）", isOn: $livePreview)
+                Text("從選單列的「聲音來源」選擇要聽的 App（例如「音樂」播放的廣播劇 CD），只會擷取那個 App 的聲音。辨識語言跟著「來源語言」設定，自動偵測時用日文。每句講完後會再單獨辨識一次（比較準），字幕才換成正式版本。用 LLM 翻譯時會提示模型「這是語音辨識結果、可能有同音字錯誤」，讓它依上下文修正。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

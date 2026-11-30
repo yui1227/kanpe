@@ -17,6 +17,8 @@ final class SubtitleViewModel: ObservableObject {
     @Published var lines: [SubtitleLine] = []
     /// 正在辨識、還沒成句的文字
     @Published var pending = ""
+    /// pending 的暫定譯文（邊講邊翻）
+    @Published var pendingTranslation = ""
     @Published var status = ""
     @Published var isError = false
     @Published var isListening = false
@@ -31,6 +33,7 @@ final class SubtitleViewModel: ObservableObject {
     func reset() {
         lines = []
         pending = ""
+        pendingTranslation = ""
         status = ""
         isError = false
         modelOffer = nil
@@ -94,13 +97,22 @@ struct SubtitleView: View {
             }
 
             if !vm.pending.isEmpty {
-                Text(vm.pending + "…")
-                    .font(.system(size: fontSize * 0.8))
-                    .italic()
-                    .foregroundStyle(.tertiary)
-                    .multilineTextAlignment(textAlignment)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: center ? .center : .leading)
+                VStack(alignment: alignment, spacing: 2) {
+                    if showOriginal || vm.pendingTranslation.isEmpty {
+                        Text(vm.pending + "…")
+                            .font(.system(size: fontSize * 0.8))
+                            .foregroundStyle(.tertiary)
+                    }
+                    if !vm.pendingTranslation.isEmpty {
+                        Text(vm.pendingTranslation + "…")
+                            .font(.system(size: fontSize))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .italic()
+                .multilineTextAlignment(textAlignment)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: center ? .center : .leading)
             } else if vm.lines.isEmpty && vm.isListening && vm.modelOffer == nil {
                 Text("等待聲音…")
                     .font(.system(size: fontSize * 0.8))
@@ -177,8 +189,7 @@ final class ListeningController {
     }()
 
     private var capture: AudioCapture?
-    private var session: AnyObject?       // SpeechSession（macOS 26）
-    private var segmenter = SubtitleSegmenter()
+    private var pipeline: AnyObject?      // ListeningPipeline（macOS 26）
     private var levelTimer: Timer?
     private var settleTimer: Timer?
     private var startTask: Task<Void, Never>?
@@ -187,6 +198,12 @@ final class ListeningController {
 
     /// 每一句從「辨識成句」到「譯文出現」的時間（自我測試用）
     private(set) var translationLatencies: [Double] = []
+    /// 暫定譯文：翻譯中的工作、翻譯期間 pending 又變了、最近一次的（原文, 譯文）
+    private var previewTask: Task<Void, Never>?
+    private var previewDirty = false
+    private var lastPreview: (source: String, translated: String)?
+    /// 暫定譯文出現的次數（自我測試用）
+    private(set) var previewCount = 0
 
     var isListening: Bool { vm.isListening }
 
@@ -235,13 +252,15 @@ final class ListeningController {
         levelTimer = nil
         settleTimer?.invalidate()
         settleTimer = nil
+        previewTask?.cancel()
+        previewTask = nil
         capture?.stop()
         capture = nil
-        if #available(macOS 26.0, *), let s = session as? SpeechSession {
-            // 把最後還沒定案的那句也翻完
-            Task { await s.finish() }
+        if #available(macOS 26.0, *), let p = pipeline as? ListeningPipeline {
+            // 把最後那句也辨識、翻完
+            Task { await p.finish() }
         }
-        session = nil
+        pipeline = nil
         if vm.isListening {
             vm.isListening = false
             vm.level = 0
@@ -253,21 +272,20 @@ final class ListeningController {
     private func run(source: AudioSource, includeSelf: Bool) async {
         let language = AppSettings.shared.speechLanguage
         do {
-            let s = try await SpeechSession.make(language: language)
-            guard !Task.isCancelled else { return }
-            segmenter = SubtitleSegmenter()
-            s.onVolatile = { [weak self] text in self?.handleVolatile(text) }
-            s.onFinal = { [weak self] text in self?.handleFinal(text) }
-            s.onError = { [weak self] error in
+            let p = ListeningPipeline(language: language)
+            p.onLine = { [weak self] text, _, _ in self?.addLine(text) }
+            p.onPending = { [weak self] text in self?.setPending(text) }
+            p.onError = { [weak self] error in
                 guard let self, self.isListening else { return }
                 self.stop()
                 self.vm.fail("語音辨識中斷：\(error.localizedDescription)")
             }
-            try await s.start()
-            session = s
+            try await p.start()
+            guard !Task.isCancelled else { p.cancel(); return }
+            pipeline = p
 
             let cap = AudioCapture(
-                onBuffer: { [weak s] buffer in s?.feed(buffer) },
+                onBuffer: { [weak p] buffer in p?.feed(buffer) },
                 onError: { [weak self] error in
                     Task { @MainActor in
                         guard let self, self.isListening else { return }
@@ -282,9 +300,9 @@ final class ListeningController {
             levelTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self, weak cap] _ in
                 MainActor.assumeIsolated { self?.vm.level = cap?.level ?? 0 }
             }
-            // 暫定文字停住（講者停頓）就先成句翻譯
-            settleTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.settleTick() }
+            // 辨識中的文字停在句尾標點夠久就切句
+            settleTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak p] _ in
+                MainActor.assumeIsolated { p?.tick(now: CACurrentMediaTime()) }
             }
         } catch SpeechError.modelNotInstalled(let name) {
             vm.isListening = false
@@ -315,28 +333,49 @@ final class ListeningController {
 
     // MARK: - 辨識結果
 
-    private func handleVolatile(_ text: String) {
-        for sentence in segmenter.volatile(text, at: CACurrentMediaTime()) { addLine(sentence) }
-        vm.pending = segmenter.pending
+    private func setPending(_ text: String) {
+        guard text != vm.pending else { return }
+        vm.pending = text
+        if text.isEmpty {
+            vm.pendingTranslation = ""
+            return
+        }
+        // 辨識結果改寫了前面的字：舊的暫定譯文已經對不上，先拿掉
+        if let last = lastPreview, !text.hasPrefix(last.source) { vm.pendingTranslation = "" }
+        schedulePreview()
     }
 
-    private func settleTick() {
-        let sentences = segmenter.tick(at: CACurrentMediaTime())
-        guard !sentences.isEmpty else { return }
-        for sentence in sentences { addLine(sentence) }
-        vm.pending = segmenter.pending
-    }
-
-    private func handleFinal(_ text: String) {
-        for sentence in segmenter.final(text) { addLine(sentence) }
-        vm.pending = ""
+    /// 邊講邊翻：辨識中的文字每次更新就用 Apple 翻譯（每句幾十毫秒）先顯示暫定譯文。
+    /// 同時只翻一個；翻譯期間文字又變了，翻完再翻最新的。
+    private func schedulePreview() {
+        let source = AppSettings.shared.speechLanguage
+        guard AppSettings.shared.livePreview, !LanguageDetect.isTraditionalChinese(source) else { return }
+        if previewTask != nil { previewDirty = true; return }
+        let text = vm.pending
+        previewDirty = false
+        previewTask = Task { [weak self] in
+            let translated = try? await self?.translator.appleTranslate(text, source: source, useCache: false)
+            guard let self, !Task.isCancelled else { return }
+            self.previewTask = nil
+            if let translated, !self.vm.pending.isEmpty {
+                self.lastPreview = (text, translated)
+                // 文字已經成句交出去了（pending 換成下一句的開頭）就不要蓋上去
+                if self.vm.pending.hasPrefix(text) || text.hasPrefix(self.vm.pending) {
+                    self.vm.pendingTranslation = translated
+                    self.previewCount += 1
+                }
+            }
+            if self.previewDirty { self.schedulePreview() }
+        }
     }
 
     private func addLine(_ text: String) {
         // 只有標點或空白的片段不翻
-        guard text.contains(where: { !SubtitleSegmenter.terminators.contains($0) && !$0.isPunctuation && !$0.isWhitespace })
-        else { return }
+        guard SubtitlePunctuation.hasContent(text) else { return }
         let id = vm.append(text)
+        // 先沿用暫定譯文，不必閃一下「…」（重新辨識的文字可能和暫定時不同，正式譯文馬上會蓋過去）
+        if let last = lastPreview, !last.translated.isEmpty { vm.update(id, translated: last.translated) }
+        lastPreview = nil
         let source = AppSettings.shared.speechLanguage
         let started = CACurrentMediaTime()
         Task {

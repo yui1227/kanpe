@@ -85,6 +85,7 @@ enum Keys {
     static let audioSource = "audioSource"
     static let subtitleWidth = "subtitleWidth"
     static let subtitleLines = "subtitleLines"
+    static let livePreview = "subtitleLivePreview"
 }
 
 enum Defaults {
@@ -154,6 +155,8 @@ final class AppSettings: @unchecked Sendable {
     }
     /// 聽譯模式辨識的語言：來源語言設為自動時用日文
     var speechLanguage: Locale.Language { source.localeLanguage ?? Locale.Language(identifier: "ja") }
+    /// 邊講邊翻：辨識中的文字先用 Apple 翻譯顯示暫定譯文（預設開）
+    var livePreview: Bool { d.object(forKey: Keys.livePreview) as? Bool ?? true }
     /// 字幕條寬度
     var subtitleWidth: CGFloat {
         get { let w = d.double(forKey: Keys.subtitleWidth); return w > 0 ? CGFloat(w) : 720 }

@@ -383,8 +383,15 @@ enum SelfTest {
 
         p.play()
         let playStart = CACurrentMediaTime()
-        try? await Task.sleep(for: .seconds(p.duration))
+        // 播放中每 50ms 記下暫定譯文（邊講邊翻）的變化
+        var previews: [(at: Double, text: String)] = []
+        while CACurrentMediaTime() - playStart < p.duration {
+            let t = l.vm.pendingTranslation
+            if !t.isEmpty, t != previews.last?.text { previews.append((CACurrentMediaTime() - playStart, t)) }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
         let playEnd = CACurrentMediaTime()
+        for pv in previews.prefix(12) { log(String(format: "  暫定 +%.1fs  %@", pv.at, pv.text)) }
 
         // 播完後等最後一句翻好
         let expected = ["おはようございます", "レッスン", "緊張"]
@@ -405,6 +412,18 @@ enum SelfTest {
         check(l.vm.lines.count >= 3, "依停頓與句尾標點斷成至少三句（實際 \(l.vm.lines.count) 句）")
         check(!l.vm.lines.contains { $0.failed }, "沒有翻譯失敗的句子")
         check(tail < 3000, "最後一句在播放結束後 3 秒內翻好")
+        if AppSettings.shared.livePreview {
+            check(!previews.isEmpty, "邊講邊翻：播放中就顯示暫定譯文（\(previews.count) 次）")
+            // 每一句的暫定譯文比正式成句早多少
+            let lines = l.vm.lines
+            for (i, line) in lines.enumerated() {
+                let lineAt = line.createdAt - playStart
+                let prevAt = i > 0 ? lines[i - 1].createdAt - playStart : 0
+                if let first = previews.first(where: { $0.at > prevAt && $0.at <= lineAt }) {
+                    log(String(format: "  「%@…」暫定譯文比成句早 %.1f 秒", String(line.original.prefix(6)), lineAt - first.at))
+                }
+            }
+        }
 
         try? await Task.sleep(for: .milliseconds(300))
         await savePanelImage(l.panel, name: "subtitle.png")

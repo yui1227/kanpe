@@ -17,107 +17,42 @@ enum SpeechError: LocalizedError {
     }
 }
 
-/// 把語音辨識的「暫定／定案」結果切成要翻譯的句子。
-///
-/// - 暫定文字裡出現句尾標點，而且標點後面已經辨識出新的字（代表講者已經往下說，前面不太會再變），
-///   就先把那一句交出去翻譯，不必等整段講完。
-/// - 暫定文字停住不動（講者在停頓）：結尾是句尾標點時停 `settleWithPunctuation` 秒、
-///   沒有標點時停 `settleWithoutPunctuation` 秒就交出去。辨識器在講話中大約每秒更新一次，
-///   停頓時完全不更新，所以「停住」幾乎就代表一句講完了。不必等下一句開口或整段定案。
-/// - 定案時把這一段還沒交出去的部分交出去，然後開始下一段。
-/// - 定案文字有時會跟暫定時不同（例如少了標點），用比對找出已交出的部分，避免重複翻譯。
-struct SubtitleSegmenter {
-    static let terminators: Set<Character> = ["。", "！", "？", "!", "?", "…", "♪"]
-
-    /// 這一段（utterance）已經交出去翻譯的句子
-    private(set) var committed: [String] = []
-
-    /// 目前還沒交出去的暫定文字（給字幕條顯示「辨識中」）
-    private(set) var pending = ""
-    /// pending 最後一次改變的時間
-    private var pendingSince: Double = 0
-
-    var settleWithPunctuation: Double = 0.5
-    var settleWithoutPunctuation: Double = 2.0
-
-    /// 定時呼叫：暫定文字停住夠久就交出去
-    mutating func tick(at now: Double) -> [String] {
-        guard !pending.isEmpty else { return [] }
-        let endsSentence = pending.last.map { Self.terminators.contains($0) } ?? false
-        let wait = endsSentence ? settleWithPunctuation : settleWithoutPunctuation
-        guard now - pendingSince >= wait else { return [] }
-        let sentence = pending
-        committed.append(sentence)
-        pending = ""
-        return [sentence]
+/// 帶時間的辨識結果：每一小段文字在音訊裡的起訖秒數（從開始餵音訊算起）
+struct TimedText: Sendable, Equatable {
+    struct Piece: Sendable, Equatable {
+        var text: String
+        var start: Double
+        var end: Double
     }
+    var pieces: [Piece]
+    var string: String { pieces.map(\.text).joined() }
 
-    /// 收到暫定結果，回傳可以先翻譯的完整句子
-    mutating func volatile(_ text: String, at now: Double = 0) -> [String] {
-        let rest = remainder(of: text)
-        var out: [String] = []
-        var current = ""
-        var lastCut = rest.startIndex
-        var i = rest.startIndex
-        while i < rest.endIndex {
-            let c = rest[i]
-            current.append(c)
-            let next = rest.index(after: i)
-            // 連續標點（例如「！？」「……」）一起算進同一句
-            if Self.terminators.contains(c), next < rest.endIndex, !Self.terminators.contains(rest[next]) {
-                let sentence = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !sentence.isEmpty { out.append(sentence) }
-                current = ""
-                lastCut = next
-            }
-            i = next
-        }
-        committed += out
-        let newPending = String(rest[lastCut...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        if newPending != pending { pendingSince = now }
-        pending = newPending
-        return out
-    }
-
-    /// 收到定案結果，回傳這一段剩下要翻譯的部分，並開始新的一段
-    mutating func final(_ text: String) -> [String] {
-        let rest = remainder(of: text).trimmingCharacters(in: .whitespacesAndNewlines)
-        committed = []
-        pending = ""
-        return rest.isEmpty ? [] : [rest]
-    }
-
-    /// 去掉已經交出去的部分
-    private func remainder(of text: String) -> Substring {
-        guard !committed.isEmpty else { return Substring(text) }
-        let done = committed.joined()
-        if text.hasPrefix(done) { return text.dropFirst(done.count) }
-        // 文字被改過（例如標點不同）：忽略標點與空白再比對一次
-        let strip: (Character) -> Bool = { Self.terminators.contains($0) || $0.isWhitespace || "、，,".contains($0) }
-        let doneCore = done.filter { !strip($0) }
-        var matched = 0
-        var idx = text.startIndex
-        while idx < text.endIndex, matched < doneCore.count {
-            if !strip(text[idx]) {
-                guard text[idx] == doneCore[doneCore.index(doneCore.startIndex, offsetBy: matched)] else { break }
-                matched += 1
-            }
-            idx = text.index(after: idx)
-        }
-        if matched == doneCore.count {
-            // 已交出的句子後面緊接的標點也一併略過
-            while idx < text.endIndex, strip(text[idx]) { idx = text.index(after: idx) }
-            return text[idx...]
-        }
-        // 對不上：用最後一句定位
-        if let last = committed.last, let r = text.range(of: last, options: .backwards) {
-            return text[r.upperBound...]
-        }
-        return Substring(text)
+    /// 只留下在 `time` 之後才開始講的部分（已經切出去重新辨識的就不要再顯示）
+    func after(_ time: Double) -> String {
+        pieces.filter { $0.start >= time - 0.05 }.map(\.text).joined()
     }
 }
 
 /// 串流語音辨識：餵進 PCM 音訊，回報暫定／定案文字（macOS 26 SpeechAnalyzer，完全在本機執行）
+/// 語音辨識模式：串流（辨識中的暫定文字）用快速，逐句重新辨識用準確。
+///
+/// 實測（`SpeechExperiment`）也比較過 DictationTranscriber（Siri 聽寫模型）：它的專有名詞提示
+///（`AnalysisContext.contextualStrings`）能讓人名寫對，但多人對話時會整句漏掉，錯字率約 75%，
+/// 不適合廣播劇；SpeechTranscriber 則不理會專有名詞提示。所以兩者都沒有採用。
+enum SpeechModel: String, CaseIterable, Sendable {
+    /// 快速模式（`.fastResults`）：暫定結果較快、正確率稍低
+    case fast
+    /// 不開快速模式：比較準
+    case accurate
+
+    var title: String {
+        switch self {
+        case .fast: return "快速"
+        case .accurate: return "準確"
+        }
+    }
+}
+
 @available(macOS 26.0, *)
 final class SpeechSession: @unchecked Sendable {
     private let transcriber: SpeechTranscriber
@@ -129,24 +64,26 @@ final class SpeechSession: @unchecked Sendable {
     private let lock = NSLock()
 
     /// 暫定結果（在主執行緒呼叫）
-    var onVolatile: (@MainActor (String) -> Void)?
+    var onVolatile: (@MainActor (TimedText) -> Void)?
     /// 定案結果（在主執行緒呼叫）
-    var onFinal: (@MainActor (String) -> Void)?
+    var onFinal: (@MainActor (TimedText) -> Void)?
     var onError: (@MainActor (Error) -> Void)?
 
     let locale: Locale
+    let model: SpeechModel
 
-    private init(locale: Locale) {
+    private init(locale: Locale, model: SpeechModel) {
         self.locale = locale
+        self.model = model
         transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                        reportingOptions: [.volatileResults, .fastResults],
+                                        reportingOptions: model == .fast ? [.volatileResults, .fastResults] : [.volatileResults],
                                         attributeOptions: [.audioTimeRange])
         analyzer = SpeechAnalyzer(modules: [transcriber],
                                   options: .init(priority: .userInitiated, modelRetention: .processLifetime))
     }
 
     /// 建立辨識 session；模型沒安裝時丟出 `SpeechError.modelNotInstalled`
-    static func make(language: Locale.Language) async throws -> SpeechSession {
+    static func make(language: Locale.Language, model: SpeechModel = .fast) async throws -> SpeechSession {
         let wanted = Locale(identifier: language.maximalIdentifier)
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: wanted) else {
             throw SpeechError.unsupportedLocale(LanguageDetect.displayName(language))
@@ -155,7 +92,7 @@ final class SpeechSession: @unchecked Sendable {
         guard installed.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) else {
             throw SpeechError.modelNotInstalled(LanguageDetect.displayName(language))
         }
-        return SpeechSession(locale: locale)
+        return SpeechSession(locale: locale, model: model)
     }
 
     /// 下載語音辨識模型（使用者按了「下載」才呼叫）
@@ -181,7 +118,7 @@ final class SpeechSession: @unchecked Sendable {
         resultsTask = Task { [self] in
             do {
                 for try await r in transcriber.results {
-                    let text = String(r.text.characters)
+                    let text = Self.timed(r.text)
                     let final = r.isFinal
                     await MainActor.run {
                         if final { self.onFinal?(text) } else { self.onVolatile?(text) }
@@ -193,6 +130,38 @@ final class SpeechSession: @unchecked Sendable {
         }
         try await analyzer.start(inputSequence: stream)
     }
+
+    static func timed(_ s: AttributedString) -> TimedText {
+        var pieces: [TimedText.Piece] = []
+        var lastEnd = 0.0
+        for run in s.runs {
+            let text = String(s[run.range].characters)
+            if let r = run.audioTimeRange {
+                let start = r.start.seconds, end = r.end.seconds
+                pieces.append(.init(text: text, start: start, end: end))
+                lastEnd = end
+            } else {
+                // 標點之類沒有時間的字：接在前一段後面
+                pieces.append(.init(text: text, start: lastEnd, end: lastEnd))
+            }
+        }
+        return TimedText(pieces: pieces)
+    }
+
+    /// 辨識一段完整的音訊（逐句重新辨識用）：開一個新的辨識、餵完、等定案。
+    /// 串流辨識在長時間、多人對話時會漏句或被前後文帶偏，一句一句單獨辨識準很多。
+    static func recognize(_ buffer: AVAudioPCMBuffer, language: Locale.Language,
+                          model: SpeechModel = .accurate) async throws -> String {
+        let session = try await make(language: language, model: model)
+        let box = FinalBox()
+        await MainActor.run { session.onFinal = { box.parts.append($0.string) } }
+        try await session.start()
+        session.feed(buffer)
+        await session.finish()
+        return await MainActor.run { box.parts.joined() }
+    }
+
+    private final class FinalBox: @unchecked Sendable { var parts: [String] = [] }
 
     /// 餵音訊（任何執行緒都可以呼叫；格式不同會自動轉換）
     func feed(_ buffer: AVAudioPCMBuffer) {

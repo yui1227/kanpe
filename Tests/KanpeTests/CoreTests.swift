@@ -122,57 +122,105 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
     }
 }
 
-// MARK: - 聽譯模式
 
-@Suite struct SegmenterTests {
-    @Test func commitsSentenceOnceSpeakerMovesOn() {
-        var s = SubtitleSegmenter()
-        // 逐字長出來：句尾標點後面還沒有新字時先不交出
-        #expect(s.volatile("プロデューサーさん、おはようございます").isEmpty)
-        #expect(s.volatile("プロデューサーさん、おはようございます。").isEmpty)
-        #expect(s.pending == "プロデューサーさん、おはようございます。")
-        // 後面出現新的字：前一句確定
-        #expect(s.volatile("プロデューサーさん、おはようございます。今") == ["プロデューサーさん、おはようございます。"])
-        #expect(s.pending == "今")
-        // 同一句不會重複交出
-        #expect(s.volatile("プロデューサーさん、おはようございます。今日のレッスンは").isEmpty)
-        #expect(s.pending == "今日のレッスンは")
+// MARK: - 聽譯
+
+/// 產生測試聲音：一段一段的「人聲」（多個頻率疊加、有音節起伏）中間夾著停頓，可加背景噪音
+private func syntheticSpeech(_ parts: [(speech: Double, pause: Double)], noise: Float = 0) -> [Float] {
+    var out: [Float] = []
+    var rng = SystemRandomNumberGenerator()
+    for part in parts {
+        let n = Int(part.speech * 16_000)
+        for i in 0..<n {
+            let t = Double(i) / 16_000
+            let syllable = 0.5 + 0.5 * sin(2 * .pi * 4 * t)        // 每秒 4 個音節
+            let v = sin(2 * .pi * 220 * t) + 0.5 * sin(2 * .pi * 440 * t) + 0.3 * sin(2 * .pi * 880 * t)
+            out.append(Float(v * syllable * 0.2))
+        }
+        out += [Float](repeating: 0, count: Int(part.pause * 16_000))
+    }
+    if noise > 0 { for i in out.indices { out[i] += Float.random(in: -1...1, using: &rng) * noise } }
+    return out
+}
+
+/// 分成 0.1 秒一塊餵進去（模擬 ScreenCaptureKit 送來的音訊）
+private func feedAll(_ samples: [Float], into seg: inout VoiceSegmenter) -> [Utterance] {
+    var out: [Utterance] = []
+    var i = 0
+    while i < samples.count {
+        let j = min(i + 1600, samples.count)
+        out += seg.append(Array(samples[i..<j]))
+        i = j
+    }
+    if let u = seg.flush() { out.append(u) }
+    return out
+}
+
+@Suite struct VoiceSegmenterTests {
+    @Test func splitsOnPauses() {
+        var seg = VoiceSegmenter()
+        let audio = syntheticSpeech([(0.3, 0), (1.5, 1.0), (2.0, 0.8), (1.0, 1.0)])
+        let u = feedAll(audio, into: &seg)
+        #expect(u.count == 3, "\(u.map { ($0.start, $0.end) })")
+        // 第一句從 0.3 秒開始講，往前多留 preRoll
+        if let first = u.first {
+            #expect(abs(first.start - (0.3 - seg.preRoll)) < 0.1)
+            #expect(abs(first.end - (1.8 + seg.postRoll)) < 0.1)
+        }
     }
 
-    @Test func finalReturnsOnlyTheRest() {
-        var s = SubtitleSegmenter()
-        _ = s.volatile("おはようございます。今日は")
-        #expect(s.final("おはようございます。今日はいい天気ですね。") == ["今日はいい天気ですね。"])
-        // 新的一段
-        #expect(s.final("次の一段です。") == ["次の一段です。"])
+    @Test func worksOverBackgroundNoise() {
+        var seg = VoiceSegmenter()
+        let audio = syntheticSpeech([(0.0, 3.0), (1.5, 1.0), (1.5, 1.0)], noise: 0.01)
+        let u = feedAll(audio, into: &seg)
+        // 剛開始 1 秒還不知道背景多大聲，噪音可能被切成一段（交給辨識器會是空的，會被丟掉）；
+        // 之後兩句人聲要正確切開
+        let speech = u.filter { $0.end > 2.0 }
+        #expect(speech.count == 2, "\(u.map { ($0.start, $0.end) })")
+        #expect(u.filter { $0.end <= 2.0 }.allSatisfy { $0.end < 1.6 }, "噪音只會在開頭被誤判")
     }
 
-    @Test func finalWithDroppedPunctuationDoesNotDuplicate() {
-        var s = SubtitleSegmenter()
-        _ = s.volatile("今日のレッスンは何時からですか？私")
-        // 定案時「？」不見了（實測 SpeechTranscriber 會這樣）
-        #expect(s.final("今日のレッスンは何時からですか私ちょっと緊張しています。") == ["私ちょっと緊張しています。"])
+    @Test func shortPausesInsideASentenceDoNotSplit() {
+        var seg = VoiceSegmenter()
+        let audio = syntheticSpeech([(0.5, 0.0), (0.8, 0.25), (0.8, 0.25), (0.8, 1.0)])
+        #expect(feedAll(audio, into: &seg).count == 1)
     }
 
-    @Test func commitsWhenSpeakerPauses() {
-        var s = SubtitleSegmenter()
-        _ = s.volatile("おはようございます。", at: 0)
-        #expect(s.tick(at: 0.3).isEmpty)                         // 還沒停夠久
-        #expect(s.tick(at: 0.6) == ["おはようございます。"])        // 句尾標點 + 停 0.5 秒
-        #expect(s.pending.isEmpty)
-        // 接著講的下一句不會把上一句重複交出
-        #expect(s.volatile("おはようございます。今日は", at: 1.5).isEmpty)
-        #expect(s.pending == "今日は")
-        // 沒有標點：要停 2 秒
-        #expect(s.tick(at: 2.5).isEmpty)
-        #expect(s.tick(at: 3.6) == ["今日は"])
-        // 定案時只回傳剩下的
-        #expect(s.final("おはようございます。今日はいい天気ですね。") == ["いい天気ですね。"])
+    @Test func ignoresClicks() {
+        var seg = VoiceSegmenter()
+        let audio = syntheticSpeech([(0.5, 0.5), (0.08, 1.0), (0.1, 1.0)])
+        // 0.5 秒那段算一句，0.08 / 0.1 秒的雜音不算
+        #expect(feedAll(audio, into: &seg).count == 1)
     }
 
-    @Test func keepsConsecutivePunctuationTogether() {
-        var s = SubtitleSegmenter()
-        #expect(s.volatile("えっ！？本当") == ["えっ！？"])
+    @Test func forcesCutWhenNoPause() {
+        var seg = VoiceSegmenter()
+        seg.maxLength = 4
+        let u = feedAll(syntheticSpeech([(9.0, 0.5)]), into: &seg)
+        #expect(u.count >= 2, "沒有停頓也要在 maxLength 內切開：\(u.map { ($0.start, $0.end) })")
+        #expect(u.allSatisfy { $0.duration <= 4.5 })
+    }
+
+    @Test func externalCutAndHint() {
+        var seg = VoiceSegmenter()
+        var out = seg.append(syntheticSpeech([(0.0, 0.5), (3.0, 0.0)]))
+        #expect(out.isEmpty)
+        // 串流辨識說 2.0 秒有句尾標點
+        let cut = seg.cut(at: 2.0)
+        #expect(cut != nil)
+        #expect(abs((cut?.end ?? 0) - (2.0 + seg.postRoll)) < 0.05)
+        out = seg.append(syntheticSpeech([(0.0, 1.0)]))
+        // 後半段（2.15～3.5 秒）在停頓後交出去，不會和前半段重疊
+        #expect(out.count == 1)
+        if let rest = out.first, let cut { #expect(rest.start >= cut.end - 0.001) }
+
+        // 聲音小到分不出來，但辨識器認出了字：照樣切出一句
+        var quiet = VoiceSegmenter()
+        let silence = [Float](repeating: 0.0005, count: 16_000 * 3)
+        _ = quiet.append(Array(silence[0..<16_000 * 2]))
+        quiet.hint(speechFrom: 0.8, to: 1.6)
+        let u = quiet.append(Array(silence[(16_000 * 2)...]))
+        #expect(u.count == 1, "hint 標出來的那段要交出去")
     }
 }
 
@@ -180,17 +228,8 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
     /// 用系統的日文語音（Kyoko）合成一段有停頓的對話，實際跑一次串流語音辨識
     @Test func recognizesSynthesizedJapanese() async throws {
         guard #available(macOS 26.0, *) else { return }
-        let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-speech-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appending(path: "drama.aiff")
-        let say = Process()
-        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-        say.arguments = ["-v", "Kyoko", "-o", url.path,
-                         "おはようございます。[[slnc 1200]] 今日もよろしくお願いします。"]
-        try say.run()
-        say.waitUntilExit()
-        try #require(say.terminationStatus == 0)
+        let url = try synthesize("おはようございます。[[slnc 1200]] 今日もよろしくお願いします。")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let session: SpeechSession
         do {
@@ -198,60 +237,73 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
         } catch SpeechError.modelNotInstalled {
             return   // 這台沒有日文語音模型：略過
         }
-        final class Box: @unchecked Sendable { var finals: [String] = []; var volatiles = 0 }
+        final class Box: @unchecked Sendable { var finals: [TimedText] = []; var volatiles = 0 }
         let box = Box()
         await MainActor.run {
             session.onFinal = { box.finals.append($0) }
             session.onVolatile = { _ in box.volatiles += 1 }
         }
         try await session.start()
-
         let file = try AVAudioFile(forReading: url)
-        let chunk: AVAudioFrameCount = 1600
-        while file.framePosition < file.length {
-            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
-            try file.read(into: buf, frameCount: chunk)
-            session.feed(buf)
-        }
+        let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+        try file.read(into: buf)
+        session.feed(buf)
         await session.finish()
-        let all = box.finals.joined()
-        #expect(all.contains("おはようございます"), "辨識結果：\(box.finals)")
-        #expect(all.contains("よろしくお願いします"), "辨識結果：\(box.finals)")
+        let all = box.finals.map(\.string).joined()
+        #expect(all.contains("おはようございます"), "辨識結果：\(all)")
+        #expect(all.contains("よろしくお願いします"), "辨識結果：\(all)")
         #expect(box.volatiles > 0, "應該有暫定結果")
+        // 每個字都有時間，而且第二句在 1.2 秒停頓之後
+        let pieces = box.finals.flatMap(\.pieces)
+        if let p = pieces.first(where: { $0.text.contains("今日") || $0.text.contains("よろしく") }) {
+            #expect(p.start > 1.5, "第二句的時間：\(p)")
+        }
+    }
+
+    /// 單獨辨識一句（逐句重新辨識用）
+    @Test func recognizesOneUtterance() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let url = try synthesize("今日のレッスンは何時からですか？")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let file = try AVAudioFile(forReading: url)
+        let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+        try file.read(into: buf)
+        let text: String
+        do { text = try await SpeechSession.recognize(buf, language: Locale.Language(identifier: "ja")) }
+        catch SpeechError.modelNotInstalled { return }
+        #expect(text.contains("レッスン"), "\(text)")
     }
 }
 
+/// 用 Kyoko 合成語音，存成 16kHz 單聲道 WAV
+func synthesize(_ text: String) throws -> URL {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-say-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appending(path: "say.wav")
+    let say = Process()
+    say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+    say.arguments = ["-v", "Kyoko", "-o", url.path, "--file-format=WAVE", "--data-format=LEF32@16000", text]
+    try say.run()
+    say.waitUntilExit()
+    return url
+}
+
 @Suite struct StreamingPipelineTests {
-    /// 照真實播放速度餵音訊（模擬播放廣播劇），走「語音辨識 → 斷句 → Apple 翻譯」，
+    /// 照真實播放速度餵音訊（模擬播放廣播劇），走「串流辨識 + 切句 → 逐句重新辨識 → Apple 翻譯」，
     /// 檢查句子是在播放過程中陸續出現，而不是播完才一次出現。
     @MainActor
     @Test func sentencesAppearWhileAudioIsPlaying() async throws {
         guard #available(macOS 26.0, *) else { return }
-        let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-stream-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appending(path: "drama.aiff")
-        let say = Process()
-        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-        say.arguments = ["-v", "Kyoko", "-o", url.path,
-                         "プロデューサーさん、おはようございます。[[slnc 1500]] 今日のレッスンは何時からですか？ [[slnc 1500]] 私、ちょっと緊張しています。"]
-        try say.run()
-        say.waitUntilExit()
+        let url = try synthesize("プロデューサーさん、おはようございます。[[slnc 1500]] 今日のレッスンは何時からですか？ [[slnc 1500]] 私、ちょっと緊張しています。")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
-        let session: SpeechSession
-        do { session = try await SpeechSession.make(language: Locale.Language(identifier: "ja")) }
-        catch SpeechError.modelNotInstalled { return }
-
-        var segmenter = SubtitleSegmenter()
-        var lines: [(text: String, at: Double)] = []
+        let pipeline = ListeningPipeline(language: Locale.Language(identifier: "ja"))
+        do { try await pipeline.start() } catch SpeechError.modelNotInstalled { return }
+        var lines: [(text: String, at: Double, end: Double)] = []
+        var pendings = 0
         let t0 = CFAbsoluteTimeGetCurrent()
-        session.onVolatile = { text in
-            for s in segmenter.volatile(text, at: CFAbsoluteTimeGetCurrent()) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
-        }
-        session.onFinal = { text in
-            for s in segmenter.final(text) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
-        }
-        try await session.start()
+        pipeline.onLine = { text, _, end in lines.append((text, CFAbsoluteTimeGetCurrent() - t0, end)) }
+        pipeline.onPending = { if !$0.isEmpty { pendings += 1 } }
 
         // 每 100ms 餵 100ms 的音訊
         let file = try AVAudioFile(forReading: url)
@@ -260,15 +312,14 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
         while file.framePosition < file.length {
             let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
             try file.read(into: buf, frameCount: chunk)
-            session.feed(buf)
+            pipeline.feed(buf)
             try await Task.sleep(for: .milliseconds(100))
-            for s in segmenter.tick(at: CFAbsoluteTimeGetCurrent()) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
+            pipeline.tick(now: CACurrentMediaTime())
         }
         let audioEnd = CFAbsoluteTimeGetCurrent() - t0
         let beforeEnd = lines.filter { $0.at < audioEnd }.count
-        await session.finish()
+        await pipeline.finish()
 
-        // 翻譯（Apple，沒下載語言就略過翻譯檢查）
         let controller = TranslatorController()
         var translated: [String] = []
         for line in lines {
@@ -276,14 +327,16 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
                 translated.append($0)
             }
         }
-        let report = lines.map { String(format: "+%.1fs %@", $0.at, $0.text) }.joined(separator: "\n")
+        // 每句講完（含 postRoll）到出現的時間
+        let report = lines.map { String(format: "+%.1fs（講完後 %.2fs）%@", $0.at, $0.at - $0.end, $0.text) }.joined(separator: "\n")
         print("音檔 \(String(format: "%.1f", duration)) 秒，餵完 \(String(format: "%.1f", audioEnd)) 秒\n\(report)\n譯文：\(translated)")
 
         let all = lines.map(\.text).joined()
         #expect(all.contains("おはようございます"), "\(report)")
         #expect(all.contains("緊張"), "\(report)")
-        #expect(lines.count >= 3, "應斷成至少三句：\n\(report)")
+        #expect(lines.count == 3, "應斷成三句：\n\(report)")
         #expect(beforeEnd >= 2, "至少兩句應在播放過程中就出現（實際 \(beforeEnd) 句）：\n\(report)")
+        #expect(pendings > 0, "講話中應該有「辨識中」的文字")
         if !translated.isEmpty { #expect(translated.count == lines.count) }
     }
 }

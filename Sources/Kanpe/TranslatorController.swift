@@ -343,7 +343,8 @@ final class TranslatorController {
         }
     }
 
-    func appleTranslate(_ text: String, source: Locale.Language) async throws -> String {
+    /// - Parameter useCache: 暫定譯文（邊講邊翻）不寫進快取，免得一直變動的半句話把快取洗掉
+    func appleTranslate(_ text: String, source: Locale.Language, useCache: Bool = true) async throws -> String {
         let key = "apple|" + text
         if let hit = cache.get(key) { return hit }
 
@@ -362,7 +363,7 @@ final class TranslatorController {
             // 語言被刪除了
             throw TranslatorError.needsDownload(src, target)
         }
-        cache.set(key, result)
+        if useCache { cache.set(key, result) }
         return result
     }
 
@@ -378,7 +379,7 @@ final class TranslatorController {
         case .apple:
             update(try await appleTranslate(text, source: source))
         case .llm:
-            update(try await llmTranslate(text, streamToUI: false))
+            update(try await llmTranslate(text, streamToUI: false, fromSpeech: true))
         case .hybrid:
             var gotApple = false
             if let a = try? await appleTranslate(text, source: source) {
@@ -386,15 +387,24 @@ final class TranslatorController {
                 gotApple = true
             }
             do {
-                update(try await llmTranslate(text, streamToUI: false))
+                update(try await llmTranslate(text, streamToUI: false, fromSpeech: true))
             } catch {
                 if !gotApple { throw error }
             }
         }
     }
 
-    func llmTranslate(_ text: String, streamToUI: Bool) async throws -> String {
-        let cfg = AppSettings.shared.llmConfig
+    /// 語音辨識結果送給 LLM 時加在系統提示詞後面
+    static let speechPromptNote = """
+
+    補充：這次的文字不是 OCR，而是廣播劇或動畫對白的語音辨識結果，常有同音字、聽錯的字、漏字或斷句錯誤。\
+    請先依上下文推斷原本的台詞，再翻譯成自然的台灣繁體中文；只輸出譯文。
+    """
+
+    /// - Parameter fromSpeech: 文字來自語音辨識（聽譯模式），提示模型修正同音字等錯誤
+    func llmTranslate(_ text: String, streamToUI: Bool, fromSpeech: Bool = false) async throws -> String {
+        var cfg = AppSettings.shared.llmConfig
+        if fromSpeech { cfg.systemPrompt += Self.speechPromptNote }
         let key = "llm|" + cfg.cacheKey + "|" + text
         if let hit = cache.get(key) { return hit }
 
