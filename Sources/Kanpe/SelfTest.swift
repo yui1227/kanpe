@@ -1,4 +1,5 @@
 import AppKit
+import AVFAudio
 import QuartzCore
 
 /// 自我測試：`open build/Kanpe.app --args --selftest`
@@ -21,7 +22,7 @@ enum SelfTest {
         log((ok ? "  ✅ " : "  ❌ ") + s)
     }
 
-    static func run(controller: TranslatorController) async {
+    static func run(controller: TranslatorController, listening: ListeningController) async {
         log("Kanpe 自我測試 \(Date())")
         log("macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
         for (i, s) in NSScreen.screens.enumerated() {
@@ -36,6 +37,7 @@ enum SelfTest {
         await testTranslation(controller)
         if permitted { await testLive(controller) }
         if permitted { await testWindowCapture() }
+        if permitted { await testListening(listening) }
         await testAnchor(controller)
         await testResize(controller)
         await testFocus()
@@ -344,6 +346,73 @@ enum SelfTest {
         return Double(n) / Double(w * h)
     }
 
+    // MARK: - 聽譯模式
+
+    private static var player: AVAudioPlayer?
+
+    private static func testListening(_ l: ListeningController) async {
+        log("\n[聽譯模式]")
+        guard #available(macOS 26.0, *) else { log("  需要 macOS 26，略過"); return }
+
+        // 用系統日文語音合成一段有停頓的對話（模擬廣播劇）
+        let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-selftest")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appending(path: "drama.aiff")
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-v", "Kyoko", "-o", url.path,
+                         "プロデューサーさん、おはようございます。[[slnc 1500]] 今日のレッスンは何時からですか？ [[slnc 1500]] 私、ちょっと緊張しています。"]
+        do { try say.run() } catch { check(false, "無法執行 say：\(error)"); return }
+        say.waitUntilExit()
+        guard say.terminationStatus == 0, let p = try? AVAudioPlayer(contentsOf: url) else {
+            check(false, "合成測試語音失敗"); return
+        }
+        player = p
+        log(String(format: "  測試語音 %.1f 秒（Kyoko，三句，中間停頓 1.5 秒）", p.duration))
+
+        // 只聽 Kanpe 自己的聲音（測試「指定 App」的音訊過濾器）
+        let me = AudioSource.app(bundleID: Bundle.main.bundleIdentifier ?? "com.yui1227.Kanpe", name: "Kanpe（測試）")
+        l.start(source: me, includeSelf: true)
+        let ready = await waitFor(seconds: 8) { l.vm.status.hasPrefix("聆聽中") || l.vm.isError || l.vm.modelOffer != nil }
+        log("  狀態：\(l.vm.status)\(l.vm.modelOffer.map { "（需要下載 \($0) 語音模型）" } ?? "")")
+        guard ready, l.isListening else {
+            check(false, "聽譯沒有開始：\(l.vm.status)")
+            l.close(); return
+        }
+        check(true, "開始擷取 App 聲音並啟動語音辨識")
+
+        p.play()
+        let playStart = CACurrentMediaTime()
+        try? await Task.sleep(for: .seconds(p.duration))
+        let playEnd = CACurrentMediaTime()
+
+        // 播完後等最後一句翻好
+        let expected = ["おはようございます", "レッスン", "緊張"]
+        let done = await waitFor(seconds: 8) {
+            let originals = l.vm.lines.map(\.original).joined()
+            return expected.allSatisfy { originals.contains($0) } && l.vm.lines.allSatisfy { $0.translated != nil }
+        }
+        let tail = Int((CACurrentMediaTime() - playEnd) * 1000)
+        for line in l.vm.lines {
+            log(String(format: "  +%.1fs  %@ ⇒ %@", line.createdAt - playStart, line.original, line.translated ?? "（未翻譯）"))
+        }
+        let lat = l.translationLatencies
+        if !lat.isEmpty {
+            log("  成句 → 譯文：平均 \(Int(lat.reduce(0, +) / Double(lat.count)))ms，最慢 \(Int(lat.max() ?? 0))ms")
+        }
+        log("  播放結束 → 最後一句譯文：\(tail)ms")
+        check(done, "三句台詞都辨識並翻譯出來")
+        check(l.vm.lines.count >= 3, "依停頓與句尾標點斷成至少三句（實際 \(l.vm.lines.count) 句）")
+        check(!l.vm.lines.contains { $0.failed }, "沒有翻譯失敗的句子")
+        check(tail < 3000, "最後一句在播放結束後 3 秒內翻好")
+
+        try? await Task.sleep(for: .milliseconds(300))
+        await savePanelImage(l.panel, name: "subtitle.png")
+        l.close()
+        check(!l.isListening, "可以停止聽譯")
+        player = nil
+    }
+
     // MARK: - 結果視窗錨點
 
     private static func testAnchor(_ c: TranslatorController) async {
@@ -451,8 +520,14 @@ enum SelfTest {
         c.closePanel()
     }
 
+    private static func logURL(_ name: String) -> URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/Kanpe")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appending(path: name)
+    }
+
     private static func saveImage(_ img: CGImage, name: String) {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/Kanpe/\(name)")
+        let url = logURL(name)
         try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: url)
     }
 
@@ -461,7 +536,7 @@ enum SelfTest {
         guard CGPreflightScreenCaptureAccess(),
               let img = try? await ScreenCapture.capture(rect: p.frame.insetBy(dx: -12, dy: -12), excludingSelf: false)
         else { return }
-        let url = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/Kanpe/\(name)")
+        let url = logURL(name)
         let rep = NSBitmapImageRep(cgImage: img)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
         log("  已存結果視窗截圖：\(url.path)")
@@ -525,9 +600,7 @@ enum SelfTest {
     // MARK: - 輸出
 
     private static func write() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Logs/Kanpe")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appending(path: "selftest.log")
+        let url = logURL("selftest.log")
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 }

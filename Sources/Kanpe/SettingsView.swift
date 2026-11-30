@@ -16,6 +16,7 @@ struct SettingsView: View {
     @AppStorage(Keys.liveAfterSelect) private var liveAfterSelect = true
     @AppStorage(Keys.centerTranslation) private var centerTranslation = true
     @AppStorage(Keys.captureWindow) private var captureWindow = true
+    @AppStorage(Keys.subtitleLines) private var subtitleLines = 3
 
     @State private var testing = false
     @State private var testResult = ""
@@ -73,6 +74,13 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("聽譯（聲音翻譯）") {
+                Stepper("字幕條顯示最近 \(subtitleLines) 句", value: $subtitleLines, in: 1...8)
+                Text("從選單列的「聲音來源」選擇要聽的 App（例如「音樂」播放的廣播劇 CD），只會擷取那個 App 的聲音。辨識語言跟著「來源語言」設定，自動偵測時用日文。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("顯示") {
                 Stepper("字級：\(Int(fontSize))", value: $fontSize, in: 11...32)
                 Toggle("顯示原文", isOn: $showOriginal)
@@ -83,6 +91,7 @@ struct SettingsView: View {
                 LabeledContent("框選翻譯", value: "⌥⇧T")
                 LabeledContent("翻譯上次區域（即時模式中：強制重新辨識）", value: "⌥⇧R")
                 LabeledContent("開始／停止即時翻譯", value: "⌥⇧L")
+                LabeledContent("開始／停止聽譯（聲音翻譯）", value: "⌥⇧A")
                 LabeledContent("關閉結果視窗（同時停止即時翻譯）", value: "Esc（先點一下視窗）")
                 LabeledContent("調整結果視窗寬度", value: "拖曳左右邊緣（雙擊恢復自動）")
             }

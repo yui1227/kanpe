@@ -1,4 +1,5 @@
 import AppKit
+import AVFAudio
 import Testing
 @testable import Kanpe
 
@@ -118,5 +119,171 @@ private func squash(_ s: String) -> String { s.filter { !$0.isWhitespace } }
         #expect(!LiveCapture.differs(blank, sig(glyphAt: nil)))
         #expect(LiveCapture.differs(blank, sig(glyphAt: 100)))
         #expect(LiveCapture.differs(sig(glyphAt: 100), sig(glyphAt: 200)))
+    }
+}
+
+// MARK: - 聽譯模式
+
+@Suite struct SegmenterTests {
+    @Test func commitsSentenceOnceSpeakerMovesOn() {
+        var s = SubtitleSegmenter()
+        // 逐字長出來：句尾標點後面還沒有新字時先不交出
+        #expect(s.volatile("プロデューサーさん、おはようございます").isEmpty)
+        #expect(s.volatile("プロデューサーさん、おはようございます。").isEmpty)
+        #expect(s.pending == "プロデューサーさん、おはようございます。")
+        // 後面出現新的字：前一句確定
+        #expect(s.volatile("プロデューサーさん、おはようございます。今") == ["プロデューサーさん、おはようございます。"])
+        #expect(s.pending == "今")
+        // 同一句不會重複交出
+        #expect(s.volatile("プロデューサーさん、おはようございます。今日のレッスンは").isEmpty)
+        #expect(s.pending == "今日のレッスンは")
+    }
+
+    @Test func finalReturnsOnlyTheRest() {
+        var s = SubtitleSegmenter()
+        _ = s.volatile("おはようございます。今日は")
+        #expect(s.final("おはようございます。今日はいい天気ですね。") == ["今日はいい天気ですね。"])
+        // 新的一段
+        #expect(s.final("次の一段です。") == ["次の一段です。"])
+    }
+
+    @Test func finalWithDroppedPunctuationDoesNotDuplicate() {
+        var s = SubtitleSegmenter()
+        _ = s.volatile("今日のレッスンは何時からですか？私")
+        // 定案時「？」不見了（實測 SpeechTranscriber 會這樣）
+        #expect(s.final("今日のレッスンは何時からですか私ちょっと緊張しています。") == ["私ちょっと緊張しています。"])
+    }
+
+    @Test func commitsWhenSpeakerPauses() {
+        var s = SubtitleSegmenter()
+        _ = s.volatile("おはようございます。", at: 0)
+        #expect(s.tick(at: 0.3).isEmpty)                         // 還沒停夠久
+        #expect(s.tick(at: 0.6) == ["おはようございます。"])        // 句尾標點 + 停 0.5 秒
+        #expect(s.pending.isEmpty)
+        // 接著講的下一句不會把上一句重複交出
+        #expect(s.volatile("おはようございます。今日は", at: 1.5).isEmpty)
+        #expect(s.pending == "今日は")
+        // 沒有標點：要停 2 秒
+        #expect(s.tick(at: 2.5).isEmpty)
+        #expect(s.tick(at: 3.6) == ["今日は"])
+        // 定案時只回傳剩下的
+        #expect(s.final("おはようございます。今日はいい天気ですね。") == ["いい天気ですね。"])
+    }
+
+    @Test func keepsConsecutivePunctuationTogether() {
+        var s = SubtitleSegmenter()
+        #expect(s.volatile("えっ！？本当") == ["えっ！？"])
+    }
+}
+
+@Suite struct SpeechTests {
+    /// 用系統的日文語音（Kyoko）合成一段有停頓的對話，實際跑一次串流語音辨識
+    @Test func recognizesSynthesizedJapanese() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-speech-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "drama.aiff")
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-v", "Kyoko", "-o", url.path,
+                         "おはようございます。[[slnc 1200]] 今日もよろしくお願いします。"]
+        try say.run()
+        say.waitUntilExit()
+        try #require(say.terminationStatus == 0)
+
+        let session: SpeechSession
+        do {
+            session = try await SpeechSession.make(language: Locale.Language(identifier: "ja"))
+        } catch SpeechError.modelNotInstalled {
+            return   // 這台沒有日文語音模型：略過
+        }
+        final class Box: @unchecked Sendable { var finals: [String] = []; var volatiles = 0 }
+        let box = Box()
+        await MainActor.run {
+            session.onFinal = { box.finals.append($0) }
+            session.onVolatile = { _ in box.volatiles += 1 }
+        }
+        try await session.start()
+
+        let file = try AVAudioFile(forReading: url)
+        let chunk: AVAudioFrameCount = 1600
+        while file.framePosition < file.length {
+            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
+            try file.read(into: buf, frameCount: chunk)
+            session.feed(buf)
+        }
+        await session.finish()
+        let all = box.finals.joined()
+        #expect(all.contains("おはようございます"), "辨識結果：\(box.finals)")
+        #expect(all.contains("よろしくお願いします"), "辨識結果：\(box.finals)")
+        #expect(box.volatiles > 0, "應該有暫定結果")
+    }
+}
+
+@Suite struct StreamingPipelineTests {
+    /// 照真實播放速度餵音訊（模擬播放廣播劇），走「語音辨識 → 斷句 → Apple 翻譯」，
+    /// 檢查句子是在播放過程中陸續出現，而不是播完才一次出現。
+    @MainActor
+    @Test func sentencesAppearWhileAudioIsPlaying() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "kanpe-stream-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "drama.aiff")
+        let say = Process()
+        say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        say.arguments = ["-v", "Kyoko", "-o", url.path,
+                         "プロデューサーさん、おはようございます。[[slnc 1500]] 今日のレッスンは何時からですか？ [[slnc 1500]] 私、ちょっと緊張しています。"]
+        try say.run()
+        say.waitUntilExit()
+
+        let session: SpeechSession
+        do { session = try await SpeechSession.make(language: Locale.Language(identifier: "ja")) }
+        catch SpeechError.modelNotInstalled { return }
+
+        var segmenter = SubtitleSegmenter()
+        var lines: [(text: String, at: Double)] = []
+        let t0 = CFAbsoluteTimeGetCurrent()
+        session.onVolatile = { text in
+            for s in segmenter.volatile(text, at: CFAbsoluteTimeGetCurrent()) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
+        }
+        session.onFinal = { text in
+            for s in segmenter.final(text) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
+        }
+        try await session.start()
+
+        // 每 100ms 餵 100ms 的音訊
+        let file = try AVAudioFile(forReading: url)
+        let duration = Double(file.length) / file.processingFormat.sampleRate
+        let chunk = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
+        while file.framePosition < file.length {
+            let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: chunk)!
+            try file.read(into: buf, frameCount: chunk)
+            session.feed(buf)
+            try await Task.sleep(for: .milliseconds(100))
+            for s in segmenter.tick(at: CFAbsoluteTimeGetCurrent()) { lines.append((s, CFAbsoluteTimeGetCurrent() - t0)) }
+        }
+        let audioEnd = CFAbsoluteTimeGetCurrent() - t0
+        let beforeEnd = lines.filter { $0.at < audioEnd }.count
+        await session.finish()
+
+        // 翻譯（Apple，沒下載語言就略過翻譯檢查）
+        let controller = TranslatorController()
+        var translated: [String] = []
+        for line in lines {
+            try? await controller.translateLine(line.text, source: Locale.Language(identifier: "ja")) {
+                translated.append($0)
+            }
+        }
+        let report = lines.map { String(format: "+%.1fs %@", $0.at, $0.text) }.joined(separator: "\n")
+        print("音檔 \(String(format: "%.1f", duration)) 秒，餵完 \(String(format: "%.1f", audioEnd)) 秒\n\(report)\n譯文：\(translated)")
+
+        let all = lines.map(\.text).joined()
+        #expect(all.contains("おはようございます"), "\(report)")
+        #expect(all.contains("緊張"), "\(report)")
+        #expect(lines.count >= 3, "應斷成至少三句：\n\(report)")
+        #expect(beforeEnd >= 2, "至少兩句應在播放過程中就出現（實際 \(beforeEnd) 句）：\n\(report)")
+        if !translated.isEmpty { #expect(translated.count == lines.count) }
     }
 }

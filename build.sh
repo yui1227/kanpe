@@ -42,7 +42,12 @@ if [ -z "${SIGN_IDENTITY:-}" ] && security find-identity -p codesigning 2>/dev/n
   SIGN_IDENTITY="$LOCAL_IDENTITY"
 fi
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-codesign --force --sign "$SIGN_IDENTITY" "$APP"
+# 螢幕鎖定（鑰匙圈被鎖住）時 codesign 會一直等待解鎖，所以加上時間限制
+if ! perl -e 'alarm 30; exec @ARGV' codesign --force --sign "$SIGN_IDENTITY" "$APP"; then
+  echo "❌ 簽章失敗或超過 30 秒沒有回應：鑰匙圈可能被鎖住（例如螢幕鎖定中），請解鎖後再試。" >&2
+  echo "   暫時可以用 ad-hoc 簽章：SIGN_IDENTITY=- ./build.sh（重編後要重新授權螢幕錄製）" >&2
+  exit 1
+fi
 echo "✅ 已建立 ${APP}（簽章：${SIGN_IDENTITY}）"
 
 if [ "$RUN" = 1 ]; then

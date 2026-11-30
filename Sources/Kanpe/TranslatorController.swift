@@ -366,7 +366,34 @@ final class TranslatorController {
         return result
     }
 
-    private func llmTranslate(_ text: String, streamToUI: Bool) async throws -> String {
+    /// 字幕（聽譯模式）用：依目前的引擎翻譯一句。
+    /// 兩段式時先回報 Apple 譯文，LLM 完成後再回報一次。原文已是繁中時直接回傳原文。
+    func translateLine(_ text: String, source: Locale.Language,
+                       update: @MainActor (String) -> Void) async throws {
+        if LanguageDetect.isTraditionalChinese(source) {
+            update(text)
+            return
+        }
+        switch AppSettings.shared.engine {
+        case .apple:
+            update(try await appleTranslate(text, source: source))
+        case .llm:
+            update(try await llmTranslate(text, streamToUI: false))
+        case .hybrid:
+            var gotApple = false
+            if let a = try? await appleTranslate(text, source: source) {
+                update(a)
+                gotApple = true
+            }
+            do {
+                update(try await llmTranslate(text, streamToUI: false))
+            } catch {
+                if !gotApple { throw error }
+            }
+        }
+    }
+
+    func llmTranslate(_ text: String, streamToUI: Bool) async throws -> String {
         let cfg = AppSettings.shared.llmConfig
         let key = "llm|" + cfg.cacheKey + "|" + text
         if let hit = cache.get(key) { return hit }

@@ -6,6 +6,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let controller = TranslatorController()
+    private lazy var listening = ListeningController(translator: controller)
     private var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -28,6 +29,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_L), modifiers: mods) { [weak self] in
             self?.controller.toggleLive()
         }
+        // ⌥⇧A：開始／停止聽譯（聲音翻譯）
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_A), modifiers: mods) { [weak self] in
+            self?.listening.toggle()
+        }
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in
@@ -36,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if CommandLine.arguments.contains("--selftest") {
             Task {
-                await SelfTest.run(controller: controller)
+                await SelfTest.run(controller: controller, listening: listening)
                 NSApp.terminate(nil)
             }
             return
@@ -73,6 +78,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(auto)
 
         menu.addItem(.separator())
+        menu.addItem(NSMenuItem.sectionHeader(title: "聽譯（聲音翻譯）"))
+        let listen = item(listening.isListening ? "停止聽譯" : "開始聽譯：\(s.audioSource.title)",
+                          #selector(toggleListening), key: "a")
+        listen.keyEquivalentModifierMask = [.option, .shift]
+        listen.state = listening.isListening ? .on : .off
+        menu.addItem(listen)
+        let sourceItem = NSMenuItem(title: "聲音來源", action: nil, keyEquivalent: "")
+        sourceItem.submenu = audioSourceMenu(current: s.audioSource)
+        menu.addItem(sourceItem)
+
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem.sectionHeader(title: "翻譯引擎"))
         for mode in EngineMode.allCases {
             let it = item(mode.title, #selector(setEngine(_:)))
@@ -93,6 +109,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(item("設定…", #selector(openSettings), key: ","))
         menu.addItem(item("結束 Kanpe", #selector(quit), key: "q"))
+    }
+
+    /// 聲音來源子選單：所有 App，以及目前執行中的一般 App
+    private func audioSourceMenu(current: AudioSource) -> NSMenu {
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let all = item(AudioSource.allApps.title, #selector(setAudioSource(_:)))
+        all.representedObject = AudioSource.allApps.storageValue
+        all.state = current == .allApps ? .on : .off
+        sub.addItem(all)
+        sub.addItem(.separator())
+
+        let me = ProcessInfo.processInfo.processIdentifier
+        var apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.processIdentifier != me && $0.bundleIdentifier != nil
+        }
+        // 目前選的 App 沒在執行也列出來（打勾），方便看得出設定
+        if case .app(let id, _) = current, !apps.contains(where: { $0.bundleIdentifier == id }) {
+            let it = item(current.title + "（未執行）", #selector(setAudioSource(_:)))
+            it.representedObject = current.storageValue
+            it.state = .on
+            sub.addItem(it)
+        }
+        apps.sort { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+        for app in apps {
+            guard let id = app.bundleIdentifier else { continue }
+            let name = app.localizedName ?? id
+            let source = AudioSource.app(bundleID: id, name: name)
+            let it = item(name, #selector(setAudioSource(_:)))
+            it.representedObject = source.storageValue
+            it.state = current == source || (current.storageValue.hasPrefix(id + "|")) ? .on : .off
+            if let icon = app.icon {
+                icon.size = NSSize(width: 16, height: 16)
+                it.image = icon
+            }
+            sub.addItem(it)
+        }
+        return sub
+    }
+
+    @objc private func toggleListening() { listening.toggle() }
+
+    @objc private func setAudioSource(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let source = AudioSource(storageValue: raw) else { return }
+        AppSettings.shared.audioSource = source
+        // 選了來源就直接開始聽（正在聽的話換來源）
+        listening.start(source: source)
     }
 
     private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {

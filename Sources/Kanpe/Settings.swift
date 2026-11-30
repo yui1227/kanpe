@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 // MARK: - 選項
 
@@ -81,6 +82,9 @@ enum Keys {
     static let panelWidth = "panelWidth"
     static let centerTranslation = "centerTranslation"
     static let captureWindow = "captureWindow"
+    static let audioSource = "audioSource"
+    static let subtitleWidth = "subtitleWidth"
+    static let subtitleLines = "subtitleLines"
 }
 
 enum Defaults {
@@ -141,6 +145,19 @@ final class AppSettings: @unchecked Sendable {
             if let newValue { d.set(Double(newValue), forKey: Keys.panelWidth) }
             else { d.removeObject(forKey: Keys.panelWidth) }
         }
+    }
+    /// 聽譯模式的聲音來源（預設：「音樂」App）
+    var audioSource: AudioSource {
+        get { d.string(forKey: Keys.audioSource).flatMap(AudioSource.init(storageValue:))
+                ?? .app(bundleID: "com.apple.Music", name: "音樂") }
+        set { d.set(newValue.storageValue, forKey: Keys.audioSource) }
+    }
+    /// 聽譯模式辨識的語言：來源語言設為自動時用日文
+    var speechLanguage: Locale.Language { source.localeLanguage ?? Locale.Language(identifier: "ja") }
+    /// 字幕條寬度
+    var subtitleWidth: CGFloat {
+        get { let w = d.double(forKey: Keys.subtitleWidth); return w > 0 ? CGFloat(w) : 720 }
+        set { d.set(Double(newValue), forKey: Keys.subtitleWidth) }
     }
     /// 鎖定框選範圍底下的視窗，只擷取該視窗（預設開）
     var captureWindow: Bool { d.object(forKey: Keys.captureWindow) as? Bool ?? true }
